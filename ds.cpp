@@ -1,10 +1,13 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <conio.h>
+#include <shellapi.h>
 #else
-#include <termios.h>
 #include <unistd.h>
+#include <termios.h>
+#include <sys/select.h>
 #endif
 
 #include <iostream>
@@ -116,6 +119,30 @@ static void reset_console_color() {
 #endif
 }
 
+static void clear_console() {
+    std::cout << std::flush;
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE) {
+        std::cout << "\033[2J\033[H" << std::flush;
+        return;
+    }
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (!GetConsoleScreenBufferInfo(h, &csbi)) {
+        std::cout << "\033[2J\033[H" << std::flush;
+        return;
+    }
+    DWORD cell_count = static_cast<DWORD>(csbi.dwSize.X) * static_cast<DWORD>(csbi.dwSize.Y);
+    COORD home = {0, 0};
+    DWORD written = 0;
+    FillConsoleOutputCharacterA(h, ' ', cell_count, home, &written);
+    FillConsoleOutputAttribute(h, csbi.wAttributes, cell_count, home, &written);
+    SetConsoleCursorPosition(h, home);
+#else
+    std::cout << "\033[2J\033[H" << std::flush;
+#endif
+}
+
 static void wait_any_key() {
     reset_console_color();
     std::cout << "\nKapatmak icin herhangi bir tusa basin..." << std::flush;
@@ -123,21 +150,234 @@ static void wait_any_key() {
     _getch();
     std::cout << '\n';
 #else
-    if (isatty(STDIN_FILENO)) {
-        struct termios oldt, newt;
-        if (tcgetattr(STDIN_FILENO, &oldt) == 0) {
-            newt = oldt;
-            newt.c_lflag &= ~(ICANON | ECHO);
-            tcsetattr(STDIN_FILENO, TCSANOW, &newt);
-            char ch = 0;
-            ssize_t r = read(STDIN_FILENO, &ch, 1);
-            (void)r;
-            tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-            std::cout << '\n';
-            return;
+    std::cin.get();
+#endif
+}
+
+static std::string to_lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return s;
+}
+
+static size_t utf8_length(const std::string& s) {
+    size_t count = 0;
+    for (unsigned char ch : s) {
+        if ((ch & 0xC0) != 0x80) count++;
+    }
+    return count;
+}
+
+#ifdef _WIN32
+static bool is_running_as_admin() {
+    BOOL is_admin = FALSE;
+    PSID admin_group = nullptr;
+    SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+    if (AllocateAndInitializeSid(
+            &nt_authority, 2,
+            SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_ADMINS,
+            0, 0, 0, 0, 0, 0, &admin_group)) {
+        CheckTokenMembership(nullptr, admin_group, &is_admin);
+        FreeSid(admin_group);
+    }
+    return is_admin == TRUE;
+}
+
+static std::wstring to_wide(const std::string& s) {
+    if (s.empty()) return L"";
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), -1, nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (wlen == 0) {
+        cp = CP_ACP;
+        wlen = MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, nullptr, 0);
+    }
+    if (wlen <= 1) return L"";
+    std::wstring out(static_cast<size_t>(wlen - 1), L'\0');
+    MultiByteToWideChar(cp, 0, s.c_str(), -1, &out[0], wlen);
+    return out;
+}
+
+static void request_admin_and_relaunch(const std::string& script_path) {
+    if (is_running_as_admin()) return;
+
+    wchar_t exe_path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        throw std::runtime_error("Yonetici yetkisi icin program yolu alinamadi!");
+    }
+
+    wchar_t cwd[MAX_PATH];
+    DWORD cwd_len = GetCurrentDirectoryW(MAX_PATH, cwd);
+    const wchar_t* dir_ptr = (cwd_len > 0 && cwd_len < MAX_PATH) ? cwd : nullptr;
+
+    std::wstring params;
+    if (!script_path.empty()) {
+        std::wstring wscript = to_wide(script_path);
+        wchar_t full_script[MAX_PATH];
+        DWORD flen = GetFullPathNameW(wscript.c_str(), MAX_PATH, full_script, nullptr);
+        std::wstring resolved = (flen > 0 && flen < MAX_PATH) ? std::wstring(full_script) : wscript;
+        params = L"\"" + resolved + L"\"";
+    }
+
+    HINSTANCE res = ShellExecuteW(
+        nullptr,
+        L"runas",
+        exe_path,
+        params.empty() ? nullptr : params.c_str(),
+        dir_ptr,
+        SW_SHOWNORMAL
+    );
+    if (reinterpret_cast<intptr_t>(res) <= 32) {
+        throw std::runtime_error("Yonetici yetkisi alinamadi (UAC reddedildi veya basarisiz oldu)!");
+    }
+    std::exit(0);
+}
+
+static int resolve_vk(const std::string& raw, int line) {
+    std::string k = to_lower_ascii(raw);
+    if (k.size() == 1) {
+        unsigned char ch = static_cast<unsigned char>(k[0]);
+        if (ch >= 'a' && ch <= 'z') return 'A' + (ch - 'a');
+        if (ch >= '0' && ch <= '9') return ch;
+        if (ch == ' ') return VK_SPACE;
+        if (ch == '-') return VK_OEM_MINUS;
+        if (ch == '+') return VK_OEM_PLUS;
+        if (ch == '.') return VK_OEM_PERIOD;
+        if (ch == ',') return VK_OEM_COMMA;
+    }
+    if (k == "space" || k == "bosluk") return VK_SPACE;
+    if (k == "enter" || k == "return") return VK_RETURN;
+    if (k == "esc" || k == "escape") return VK_ESCAPE;
+    if (k == "tab") return VK_TAB;
+    if (k == "backspace" || k == "sil") return VK_BACK;
+    if (k == "shift") return VK_SHIFT;
+    if (k == "ctrl" || k == "control") return VK_CONTROL;
+    if (k == "alt") return VK_MENU;
+    if (k == "up" || k == "yukari") return VK_UP;
+    if (k == "down" || k == "asagi") return VK_DOWN;
+    if (k == "left" || k == "sol") return VK_LEFT;
+    if (k == "right" || k == "sag") return VK_RIGHT;
+    if (k.size() >= 2 && k[0] == 'f') {
+        int fnum = std::atoi(k.c_str() + 1);
+        if (fnum >= 1 && fnum <= 12) return VK_F1 + (fnum - 1);
+    }
+    throw std::runtime_error("Satir " + std::to_string(line) + ": Bilinmeyen tus '" + raw + "'");
+}
+
+static bool is_key_pressed(const std::string& key_name, int line) {
+    int vk = resolve_vk(key_name, line);
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+static std::string wait_key_name() {
+    int ch = _getch();
+    if (ch == 0 || ch == 0xE0) {
+        int ext = _getch();
+        switch (ext) {
+            case 72: return "up";
+            case 80: return "down";
+            case 75: return "left";
+            case 77: return "right";
+            default: return "";
         }
     }
-    std::cin.get();
+    if (ch == 13) return "enter";
+    if (ch == 27) return "esc";
+    if (ch == 32) return "space";
+    if (ch == 8)  return "backspace";
+    if (ch == 9)  return "tab";
+    return std::string(1, static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+}
+#else
+static void request_admin_and_relaunch(const std::string& /*script_path*/) {
+    if (geteuid() != 0) {
+        throw std::runtime_error("Bu betik yonetici (sudo/root) yetkisi gerektiriyor! 'sudo' ile calistirin.");
+    }
+}
+
+static std::string read_posix_key_nonblocking(bool blocking) {
+    struct termios oldt{}, newt{};
+    tcgetattr(STDIN_FILENO, &oldt);
+    newt = oldt;
+    newt.c_lflag &= static_cast<unsigned int>(~(ICANON | ECHO));
+    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+
+    if (!blocking) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(STDIN_FILENO, &set);
+        struct timeval tv{0, 0};
+        if (select(STDIN_FILENO + 1, &set, nullptr, nullptr, &tv) <= 0) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+            return "";
+        }
+    }
+
+    char ch = 0;
+    ssize_t n = read(STDIN_FILENO, &ch, 1);
+    std::string result;
+    if (n > 0) {
+        if (ch == '\033') {
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(STDIN_FILENO, &set);
+            struct timeval tv{0, 10000};
+            if (select(STDIN_FILENO + 1, &set, nullptr, nullptr, &tv) > 0) {
+                char seq[2] = {0, 0};
+                if (read(STDIN_FILENO, &seq[0], 1) > 0 && seq[0] == '[' &&
+                    read(STDIN_FILENO, &seq[1], 1) > 0) {
+                    if (seq[1] == 'A') result = "up";
+                    else if (seq[1] == 'B') result = "down";
+                    else if (seq[1] == 'D') result = "left";
+                    else if (seq[1] == 'C') result = "right";
+                }
+            }
+            if (result.empty()) result = "esc";
+        } else if (ch == '\n' || ch == '\r') result = "enter";
+        else if (ch == ' ') result = "space";
+        else if (ch == 127 || ch == 8) result = "backspace";
+        else if (ch == '\t') result = "tab";
+        else result = std::string(1, static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    return result;
+}
+
+static bool is_key_pressed(const std::string& key_name, int /*line*/) {
+    std::string k = to_lower_ascii(key_name);
+    if (k == "bosluk") k = "space";
+    else if (k == "yukari") k = "up";
+    else if (k == "asagi") k = "down";
+    else if (k == "sol") k = "left";
+    else if (k == "sag") k = "right";
+    std::string pressed = read_posix_key_nonblocking(false);
+    return !pressed.empty() && pressed == k;
+}
+
+static std::string wait_key_name() {
+    return read_posix_key_nonblocking(true);
+}
+#endif
+
+static void open_external_file(const std::string& path, int line) {
+#ifdef _WIN32
+    std::wstring wpath = to_wide(path);
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", wpath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<intptr_t>(res) <= 32) {
+        throw std::runtime_error("Satir " + std::to_string(line) + ": Dosya acilamadi/calistirilamadi '" + path + "'");
+    }
+#elif defined(__APPLE__)
+    std::string cmd = "open \"" + path + "\" >/dev/null 2>&1 &";
+    if (std::system(cmd.c_str()) != 0) {
+        throw std::runtime_error("Satir " + std::to_string(line) + ": Dosya acilamadi '" + path + "'");
+    }
+#else
+    std::string cmd = "xdg-open \"" + path + "\" >/dev/null 2>&1 &";
+    if (std::system(cmd.c_str()) != 0) {
+        throw std::runtime_error("Satir " + std::to_string(line) + ": Dosya acilamadi '" + path + "'");
+    }
 #endif
 }
 
@@ -157,6 +397,7 @@ static bool has_ds_extension(const std::string& filename) {
            filename.compare(filename.size() - 3, 3, ".ds") == 0;
 }
 
+// "rand" -> 0 (tek sayi), "rand8" -> 8 (8'li liste), digerleri -> -1
 static int parse_rand_count(const std::string& name) {
     if (name == "rand") return 0;
     if (name.size() > 4 && name.compare(0, 4, "rand") == 0) {
@@ -174,13 +415,18 @@ static bool is_reserved_rand_name(const std::string& name) {
     return parse_rand_count(name) != -1;
 }
 
+static bool is_file_call_name(const std::string& name) {
+    return name == "crf" || name == "rdf" || name == "wrf" || name == "dtf" || name == "opf";
+}
+
 // ==========================================
 // 1. LEXER (SÖZCÜK ÇÖZÜMLEYİCİ)
 // ==========================================
 enum class TokenType {
-    NUMBER, STRING, IDENT,
-    TRUE_KW, FALSE_KW, IF_KW, ELSE_KW, REPEAT_KW, WHILE_KW, AND_KW, OR_KW,
-    PLUS, MINUS, MUL, DIV, BANG,
+    NUMBER, STRING, IDENT, DIRECTIVE,
+    TRUE_KW, FALSE_KW, IF_KW, ELIF_KW, ELSE_KW, REPEAT_KW, WHILE_KW,
+    FUNC_KW, RUN_KW, RETURN_KW, AND_KW, OR_KW,
+    PLUS, MINUS, MUL, DIV, BANG, DOT,
     EQ, EQEQ, NEQ, LT, GT, LE, GE, ANDAND, OROR,
     LPAREN, RPAREN, LBRACKET, RBRACKET, LBRACE, RBRACE, COMMA,
     NEWLINE, END_OF_FILE
@@ -212,7 +458,28 @@ static std::vector<Token> tokenize(const std::string& src) {
         if (c == ' ' || c == '\t' || c == '\r') {
             i++;
         } else if (c == '#') {
-            while (i < src.size() && src[i] != '\n') i++;
+            if (src.compare(i, 4, "#add") == 0 &&
+                (i + 4 >= src.size() || src[i + 4] == ' ' || src[i + 4] == '\t' || src[i + 4] == '\r' || src[i + 4] == '\n')) {
+                i += 4;
+                while (i < src.size() && (src[i] == ' ' || src[i] == '\t')) i++;
+                size_t start = i;
+                while (i < src.size() && src[i] != '\n' && src[i] != '\r' && src[i] != '#') {
+                    i++;
+                }
+                std::string lib = src.substr(start, i - start);
+                while (!lib.empty() && (lib.back() == ' ' || lib.back() == '\t')) {
+                    lib.pop_back();
+                }
+                if (i < src.size() && src[i] == '#') {
+                    while (i < src.size() && src[i] != '\n') i++;
+                }
+                if (lib.empty()) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": #add sonrasinda kutuphane adi bekleniyordu!");
+                }
+                tokens.push_back({TokenType::DIRECTIVE, std::move(lib), 0.0, line});
+            } else {
+                while (i < src.size() && src[i] != '\n') i++;
+            }
         } else if (c == '\n') {
             tokens.push_back({TokenType::NEWLINE, "\\n", 0.0, line});
             line++;
@@ -258,9 +525,13 @@ static std::vector<Token> tokenize(const std::string& src) {
             if (word == "true") type = TokenType::TRUE_KW;
             else if (word == "false") type = TokenType::FALSE_KW;
             else if (word == "if") type = TokenType::IF_KW;
+            else if (word == "elif") type = TokenType::ELIF_KW;
             else if (word == "else") type = TokenType::ELSE_KW;
             else if (word == "repeat") type = TokenType::REPEAT_KW;
             else if (word == "while") type = TokenType::WHILE_KW;
+            else if (word == "func") type = TokenType::FUNC_KW;
+            else if (word == "run") type = TokenType::RUN_KW;
+            else if (word == "return") type = TokenType::RETURN_KW;
             else if (word == "and") type = TokenType::AND_KW;
             else if (word == "or") type = TokenType::OR_KW;
             tokens.push_back({type, std::move(word), 0.0, line});
@@ -290,6 +561,7 @@ static std::vector<Token> tokenize(const std::string& src) {
                 case '*': type = TokenType::MUL; break;
                 case '/': type = TokenType::DIV; break;
                 case '!': type = TokenType::BANG; break;
+                case '.': type = TokenType::DOT; break;
                 case '=': type = TokenType::EQ; break;
                 case '<': type = TokenType::LT; break;
                 case '>': type = TokenType::GT; break;
@@ -317,7 +589,8 @@ static std::vector<Token> tokenize(const std::string& src) {
 // ==========================================
 enum class NodeType {
     NUM, BOOL, STR, VAR, VAR_OR_STR, ASSIGN, UNARY, BINOP, LOGIC, CONCAT,
-    LIST, INDEX, CALL, ADD_LIST, DEL_LIST, BLOCK, IF, REPEAT, WHILE
+    LIST, INDEX, CALL, ADD_LIST, DEL_LIST, BLOCK, IF, REPEAT, WHILE,
+    DIRECTIVE, FUNC_DEF, FUNC_CALL, RETURN
 };
 
 struct ASTNode {
@@ -326,6 +599,7 @@ struct ASTNode {
     double num = 0.0;
     bool flag = false;
     std::string text;
+    std::vector<std::string> params;
     TokenType op = TokenType::END_OF_FILE;
     std::unique_ptr<ASTNode> left;
     std::unique_ptr<ASTNode> right;
@@ -363,6 +637,7 @@ class Parser {
                t == TokenType::TRUE_KW  ||
                t == TokenType::FALSE_KW ||
                t == TokenType::IDENT    ||
+               t == TokenType::RUN_KW   ||
                t == TokenType::LPAREN;
     }
 
@@ -379,22 +654,22 @@ class Parser {
             if (is_reserved_rand_name(list_name)) {
                 throw std::runtime_error("Satir " + std::to_string(curr().line) + ": '" + list_name + "' degisken adi olarak kullanilamaz!");
             }
-            advance();
+            advance(); // ident
             if (curr().type != TokenType::RBRACKET) {
                 throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + fn_name + "([liste]...) sonunda ']' bekleniyordu");
             }
-            advance();
+            advance(); // ']'
             if (curr().type == TokenType::COMMA) advance();
         } else if (curr().type == TokenType::IDENT) {
             list_name = curr().text;
             if (is_reserved_rand_name(list_name)) {
                 throw std::runtime_error("Satir " + std::to_string(curr().line) + ": '" + list_name + "' degisken adi olarak kullanilamaz!");
             }
-            advance();
+            advance(); // ident
             if (curr().type != TokenType::COMMA) {
                 throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + fn_name + "(liste, deger) kullaniminda ',' bekleniyordu");
             }
-            advance();
+            advance(); // ','
         } else {
             throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + fn_name + "([liste]deger) veya " + fn_name + "(liste, deger) seklinde kullanilmalidir");
         }
@@ -403,12 +678,104 @@ class Parser {
         if (curr().type != TokenType::RPAREN) {
             throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + fn_name + "(...) cagrisinda ')' eksik");
         }
-        advance();
+        advance(); // ')'
 
         auto n = make_node(node_type, line);
         n->text = std::move(list_name);
         n->left = std::move(val);
         return n;
+    }
+
+    ASTPtr parse_file_call(const std::string& name, int line) {
+        bool is_bracket = (curr().type == TokenType::LBRACKET);
+        TokenType close_tok = is_bracket ? TokenType::RBRACKET : TokenType::RPAREN;
+        advance(); // '[' veya '('
+
+        auto n = make_node(NodeType::CALL, line);
+        n->text = name;
+
+        if (curr().type == close_tok) {
+            advance();
+            return n;
+        }
+
+        // Ilk arguman tirnaksiz dosya.uzanti (or: opf[xxx.mp4]) ise ham stringe cevir
+        bool parse_raw_filename = false;
+        {
+            size_t scan = pos_;
+            int depth = 0;
+            bool has_dot_or_div = false;
+            bool starts_with_ident_or_num =
+                (tokens_[scan].type == TokenType::IDENT || tokens_[scan].type == TokenType::NUMBER);
+            bool has_plus_or_str = false;
+
+            while (scan < tokens_.size()) {
+                TokenType t = tokens_[scan].type;
+                if (t == TokenType::END_OF_FILE || t == TokenType::NEWLINE) break;
+                if (depth == 0 && (t == TokenType::COMMA || t == close_tok)) break;
+                if (t == TokenType::LPAREN || t == TokenType::LBRACKET) depth++;
+                else if (t == TokenType::RPAREN || t == TokenType::RBRACKET) depth--;
+                else if (t == TokenType::DOT || t == TokenType::DIV) has_dot_or_div = true;
+                else if (t == TokenType::NUMBER && tokens_[scan].text.find('.') != std::string::npos) {
+                    has_dot_or_div = true;
+                }
+                else if (t == TokenType::STRING || t == TokenType::PLUS) has_plus_or_str = true;
+                scan++;
+            }
+
+            if (starts_with_ident_or_num && has_dot_or_div && !has_plus_or_str) {
+                parse_raw_filename = true;
+            }
+        }
+
+        if (parse_raw_filename) {
+            std::string raw_path;
+            while (curr().type != TokenType::COMMA && curr().type != close_tok &&
+                   curr().type != TokenType::NEWLINE && curr().type != TokenType::END_OF_FILE) {
+                raw_path += curr().text;
+                advance();
+            }
+            auto s = make_node(NodeType::STR, line);
+            s->text = std::move(raw_path);
+            n->args.push_back(std::move(s));
+        } else {
+            auto first_arg = parse_expr();
+            if (first_arg->type == NodeType::VAR) {
+                first_arg->type = NodeType::VAR_OR_STR;
+            }
+            n->args.push_back(std::move(first_arg));
+        }
+
+        while (curr().type == TokenType::COMMA) {
+            advance();
+            n->args.push_back(parse_expr());
+        }
+
+        if (curr().type != close_tok) {
+            std::string expected = is_bracket ? "']'" : "')'";
+            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + name + " cagrisinda " + expected + " eksik");
+        }
+        advance();
+        return n;
+    }
+
+    ASTPtr parse_grouped_cond(const char* kw_name) {
+        TokenType close_tok;
+        if (curr().type == TokenType::LPAREN) {
+            close_tok = TokenType::RPAREN;
+        } else if (curr().type == TokenType::LBRACKET) {
+            close_tok = TokenType::RBRACKET;
+        } else {
+            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + std::string(kw_name) + " icin '(' veya '[' bekleniyordu");
+        }
+        advance();
+        auto cond = parse_expr();
+        if (curr().type != close_tok) {
+            std::string expected = (close_tok == TokenType::RPAREN) ? "')'" : "']'";
+            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + std::string(kw_name) + " kosulunun sonunda " + expected + " bekleniyordu");
+        }
+        advance();
+        return cond;
     }
 
     ASTPtr parse_primary() {
@@ -475,10 +842,38 @@ class Parser {
             advance();
             return n;
         }
+        if (tok.type == TokenType::RUN_KW) {
+            int line = tok.line;
+            advance(); // 'run'
+            if (curr().type != TokenType::LPAREN) {
+                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": run(...) icin '(' bekleniyordu");
+            }
+            advance(); // '('
+            if (curr().type != TokenType::IDENT) {
+                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": run(...) icinde fonksiyon adi bekleniyordu");
+            }
+            std::string fn_name = curr().text;
+            advance();
+            auto n = make_node(NodeType::FUNC_CALL, line);
+            n->text = std::move(fn_name);
+            while (curr().type == TokenType::COMMA) {
+                advance();
+                n->args.push_back(parse_expr());
+            }
+            if (curr().type != TokenType::RPAREN) {
+                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": run(...) sonunda ')' bekleniyordu");
+            }
+            advance();
+            return n;
+        }
         if (tok.type == TokenType::IDENT) {
             std::string name = tok.text;
             int line = tok.line;
             advance();
+            if (is_file_call_name(name) &&
+                (curr().type == TokenType::LBRACKET || curr().type == TokenType::LPAREN)) {
+                return parse_file_call(name, line);
+            }
             if (curr().type == TokenType::LPAREN) {
                 if (name == "add") return parse_list_mut_call("add", NodeType::ADD_LIST, line);
                 if (name == "del") return parse_list_mut_call("del", NodeType::DEL_LIST, line);
@@ -487,7 +882,11 @@ class Parser {
                 n->text = name;
                 if (curr().type != TokenType::RPAREN) {
                     while (true) {
-                        n->args.push_back(parse_expr());
+                        auto arg = parse_expr();
+                        if (name == "key" && arg->type == NodeType::VAR) {
+                            arg->type = NodeType::VAR_OR_STR;
+                        }
+                        n->args.push_back(std::move(arg));
                         if (curr().type == TokenType::COMMA) advance();
                         else break;
                     }
@@ -514,6 +913,10 @@ class Parser {
         while (curr().type == TokenType::LBRACKET) {
             int line = curr().line;
             advance();
+            if (curr().type == TokenType::RBRACKET) {
+                advance(); // elma[] -> listenin kendisi
+                continue;
+            }
             auto idx = parse_expr();
             if (curr().type != TokenType::RBRACKET) {
                 throw std::runtime_error("Satir " + std::to_string(curr().line) + ": Indeks sonunda ']' bekleniyordu");
@@ -636,16 +1039,8 @@ class Parser {
 
     ASTPtr parse_repeat() {
         int line = curr().line;
-        advance();
-        if (curr().type != TokenType::LPAREN) {
-            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": repeat(...) icin '(' bekleniyordu");
-        }
-        advance();
-        auto count_expr = parse_expr();
-        if (curr().type != TokenType::RPAREN) {
-            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": repeat(...) sonunda ')' bekleniyordu");
-        }
-        advance();
+        advance(); // 'repeat'
+        auto count_expr = parse_grouped_cond("repeat");
         while (curr().type == TokenType::NEWLINE) advance();
         if (curr().type != TokenType::LBRACE) {
             throw std::runtime_error("Satir " + std::to_string(curr().line) + ": repeat blogu icin '{' bekleniyordu");
@@ -665,16 +1060,8 @@ class Parser {
 
     ASTPtr parse_while() {
         int line = curr().line;
-        advance();
-        if (curr().type != TokenType::LPAREN) {
-            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": while(...) icin '(' bekleniyordu");
-        }
-        advance();
-        auto cond = parse_expr();
-        if (curr().type != TokenType::RPAREN) {
-            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": while(...) kosulunun sonunda ')' bekleniyordu");
-        }
-        advance();
+        advance(); // 'while'
+        auto cond = parse_grouped_cond("while");
         while (curr().type == TokenType::NEWLINE) advance();
         if (curr().type != TokenType::LBRACE) {
             throw std::runtime_error("Satir " + std::to_string(curr().line) + ": while blogu icin '{' bekleniyordu");
@@ -694,19 +1081,12 @@ class Parser {
 
     ASTPtr parse_if() {
         int line = curr().line;
-        advance();
-        if (curr().type != TokenType::LPAREN) {
-            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": if(...) icin '(' bekleniyordu");
-        }
-        advance();
-        auto cond = parse_expr();
-        if (curr().type != TokenType::RPAREN) {
-            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": if(...) kosulunun sonunda ')' bekleniyordu");
-        }
-        advance();
+        const char* kw_name = (curr().type == TokenType::ELIF_KW) ? "elif" : "if";
+        advance(); // 'if' veya 'elif'
+        auto cond = parse_grouped_cond(kw_name);
         while (curr().type == TokenType::NEWLINE) advance();
         if (curr().type != TokenType::LBRACE) {
-            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": if blogu icin '{' bekleniyordu");
+            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + std::string(kw_name) + " blogu icin '{' bekleniyordu");
         }
         advance();
 
@@ -723,13 +1103,15 @@ class Parser {
             advance();
         } else {
             if (curr().type != TokenType::RBRACE) {
-                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": if blogu sonunda '}' bekleniyordu");
+                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": " + std::string(kw_name) + " blogu sonunda '}' bekleniyordu");
             }
             advance();
 
             size_t saved_pos = pos_;
             while (curr().type == TokenType::NEWLINE) advance();
-            if (curr().type == TokenType::ELSE_KW) {
+            if (curr().type == TokenType::ELIF_KW) {
+                n->else_args.push_back(parse_if());
+            } else if (curr().type == TokenType::ELSE_KW) {
                 advance();
                 while (curr().type == TokenType::NEWLINE) advance();
                 if (curr().type == TokenType::IF_KW) {
@@ -752,18 +1134,111 @@ class Parser {
         return n;
     }
 
+    ASTPtr parse_func() {
+        int line = curr().line;
+        advance(); // 'func'
+        std::string name;
+        std::vector<std::string> params;
+
+        if (curr().type == TokenType::LPAREN) {
+            advance();
+            if (curr().type != TokenType::IDENT) {
+                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": func(...) icinde fonksiyon adi bekleniyordu");
+            }
+            name = curr().text;
+            if (is_reserved_rand_name(name)) {
+                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": '" + name + "' fonksiyon adi olarak kullanilamaz!");
+            }
+            advance();
+            while (curr().type == TokenType::COMMA) {
+                advance();
+                if (curr().type != TokenType::IDENT) {
+                    throw std::runtime_error("Satir " + std::to_string(curr().line) + ": func parametre adi bekleniyordu");
+                }
+                params.push_back(curr().text);
+                advance();
+            }
+            if (curr().type != TokenType::RPAREN) {
+                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": func(...) sonunda ')' bekleniyordu");
+            }
+            advance();
+        } else if (curr().type == TokenType::IDENT) {
+            name = curr().text;
+            if (is_reserved_rand_name(name)) {
+                throw std::runtime_error("Satir " + std::to_string(curr().line) + ": '" + name + "' fonksiyon adi olarak kullanilamaz!");
+            }
+            advance();
+            if (curr().type == TokenType::LPAREN) {
+                advance();
+                if (curr().type != TokenType::RPAREN) {
+                    while (true) {
+                        if (curr().type != TokenType::IDENT) {
+                            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": func parametre adi bekleniyordu");
+                        }
+                        params.push_back(curr().text);
+                        advance();
+                        if (curr().type == TokenType::COMMA) advance();
+                        else break;
+                    }
+                }
+                if (curr().type != TokenType::RPAREN) {
+                    throw std::runtime_error("Satir " + std::to_string(curr().line) + ": func parametreleri sonunda ')' bekleniyordu");
+                }
+                advance();
+            }
+        } else {
+            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": func(ad){ ... } seklinde kullanilmalidir");
+        }
+
+        while (curr().type == TokenType::NEWLINE) advance();
+        if (curr().type != TokenType::LBRACE) {
+            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": func blogu icin '{' bekleniyordu");
+        }
+        advance();
+        auto body = parse_block_stmts(false);
+        if (curr().type != TokenType::RBRACE) {
+            throw std::runtime_error("Satir " + std::to_string(curr().line) + ": func blogu sonunda '}' bekleniyordu");
+        }
+        advance();
+
+        auto n = make_node(NodeType::FUNC_DEF, line);
+        n->text = std::move(name);
+        n->params = std::move(params);
+        n->args = std::move(body);
+        return n;
+    }
+
     ASTPtr parse_statement() {
+        if (curr().type == TokenType::DIRECTIVE) {
+            auto n = make_node(NodeType::DIRECTIVE, curr().line);
+            n->text = curr().text;
+            advance();
+            return n;
+        }
         if (curr().type == TokenType::IF_KW) return parse_if();
         if (curr().type == TokenType::REPEAT_KW) return parse_repeat();
         if (curr().type == TokenType::WHILE_KW) return parse_while();
+        if (curr().type == TokenType::FUNC_KW) return parse_func();
+        if (curr().type == TokenType::RETURN_KW) {
+            int line = curr().line;
+            advance();
+            auto n = make_node(NodeType::RETURN, line);
+            if (curr().type != TokenType::NEWLINE &&
+                curr().type != TokenType::RBRACE &&
+                curr().type != TokenType::ELSE_KW &&
+                curr().type != TokenType::END_OF_FILE) {
+                n->left = parse_expr();
+            }
+            return n;
+        }
         if (curr().type == TokenType::IDENT && peek().type == TokenType::EQ) {
             std::string name = curr().text;
             int line = curr().line;
             if (is_reserved_rand_name(name)) {
                 throw std::runtime_error("Satir " + std::to_string(line) + ": '" + name + "' degisken adi olarak kullanilamaz!");
             }
-            advance();
-            advance();
+            advance(); // ident
+            advance(); // '='
             auto n = make_node(NodeType::ASSIGN, line);
             n->text = name;
             n->left = parse_expr();
@@ -900,6 +1375,23 @@ enum class OpCode : uint8_t {
     OP_WRITE,
     OP_SLEEP,
     OP_COLOR,
+    OP_CLEAR,
+    OP_LEN,
+    OP_KEY,
+    OP_SQRT,
+    OP_ABS,
+    OP_FLOOR,
+    OP_CEIL,
+    OP_ROUND,
+    OP_POW,
+    OP_CRF,
+    OP_RDF,
+    OP_WRF,
+    OP_DTF,
+    OP_OPF,
+    OP_DEF_FUNC,
+    OP_RUN_FUNC,
+    OP_RETURN,
     OP_INPUT,
     OP_RAND,
     OP_JUMP,
@@ -960,9 +1452,6 @@ struct Chunk {
     }
 };
 
-// ==========================================
-// 5. BYTECODE COMPILER (DERLEYİCİ)
-// ==========================================
 struct SymTable {
     std::unordered_map<std::string, uint16_t> map;
     std::vector<std::string> names;
@@ -977,13 +1466,71 @@ struct SymTable {
     }
 };
 
+struct FunctionObj {
+    std::string name;
+    std::vector<uint16_t> param_slots;
+    Chunk chunk;
+};
+
+struct LibState {
+    bool has_math = false;
+    bool has_frafw = false;
+    bool has_sudo = false;
+};
+
+// ==========================================
+// 5. BYTECODE COMPILER (DERLEYİCİ)
+// ==========================================
+struct CompileCtx {
+    SymTable& sym;
+    std::vector<std::shared_ptr<FunctionObj>>& functions;
+    LibState& libs;
+    bool in_func = false;
+};
+
 static bool is_stmt_node(NodeType t) {
-    return t == NodeType::IF || t == NodeType::REPEAT || t == NodeType::WHILE || t == NodeType::BLOCK;
+    return t == NodeType::IF || t == NodeType::REPEAT || t == NodeType::WHILE ||
+           t == NodeType::BLOCK || t == NodeType::DIRECTIVE ||
+           t == NodeType::FUNC_DEF || t == NodeType::RETURN;
 }
 
-static void compile_node(const ASTNode* node, Chunk& chunk, SymTable& sym) {
+static void compile_node(const ASTNode* node, Chunk& chunk, CompileCtx& ctx);
+
+static void compile_stmt(const ASTNode* stmt, Chunk& chunk, CompileCtx& ctx) {
+    if (stmt->type == NodeType::CALL && stmt->text == "rdf") {
+        if (stmt->args.size() != 1) {
+            throw std::runtime_error("Satir " + std::to_string(stmt->line) + ": rdf[] tam olarak 1 dosya adi bekler!");
+        }
+        if (!ctx.libs.has_frafw) {
+            throw std::runtime_error("Satir " + std::to_string(stmt->line) + ": rdf[] kullanmak icin '#add frafw' eklemelisiniz!");
+        }
+        compile_node(stmt->args[0].get(), chunk, ctx);
+        chunk.emit_op(OpCode::OP_RDF, stmt->line);
+        chunk.emit_byte(1, stmt->line); // 1 = tek basina cagrildiginda yazdir
+        chunk.emit_op(OpCode::OP_POP, stmt->line);
+        return;
+    }
+    compile_node(stmt, chunk, ctx);
+    if (!is_stmt_node(stmt->type)) {
+        chunk.emit_op(OpCode::OP_POP, stmt->line);
+    }
+}
+
+static void compile_node(const ASTNode* node, Chunk& chunk, CompileCtx& ctx) {
     int line = node->line;
     switch (node->type) {
+        case NodeType::DIRECTIVE: {
+            if (node->text == "math+" || node->text == "math") {
+                ctx.libs.has_math = true;
+            } else if (node->text == "frafw") {
+                ctx.libs.has_frafw = true;
+            } else if (node->text == "sudo") {
+                ctx.libs.has_sudo = true;
+            } else {
+                throw std::runtime_error("Satir " + std::to_string(line) + ": Bilinmeyen kutuphane '#add " + node->text + "'");
+            }
+            break;
+        }
         case NodeType::NUM: {
             uint16_t idx = chunk.add_constant(Value::make_num(node->num));
             chunk.emit_op(OpCode::OP_CONST, line);
@@ -1003,34 +1550,34 @@ static void compile_node(const ASTNode* node, Chunk& chunk, SymTable& sym) {
             break;
         }
         case NodeType::VAR: {
-            uint16_t slot = sym.resolve(node->text);
+            uint16_t slot = ctx.sym.resolve(node->text);
             chunk.emit_op(OpCode::OP_GET_GLOBAL, line);
             chunk.emit_u16(slot, line);
             break;
         }
         case NodeType::VAR_OR_STR: {
-            uint16_t slot = sym.resolve(node->text);
+            uint16_t slot = ctx.sym.resolve(node->text);
             chunk.emit_op(OpCode::OP_GET_OR_STR, line);
             chunk.emit_u16(slot, line);
             break;
         }
         case NodeType::ASSIGN: {
-            compile_node(node->left.get(), chunk, sym);
-            uint16_t slot = sym.resolve(node->text);
+            compile_node(node->left.get(), chunk, ctx);
+            uint16_t slot = ctx.sym.resolve(node->text);
             chunk.emit_op(OpCode::OP_SET_GLOBAL, line);
             chunk.emit_u16(slot, line);
             break;
         }
         case NodeType::UNARY: {
-            compile_node(node->left.get(), chunk, sym);
+            compile_node(node->left.get(), chunk, ctx);
             if (node->op == TokenType::MINUS) chunk.emit_op(OpCode::OP_NEG, line);
             else if (node->op == TokenType::BANG) chunk.emit_op(OpCode::OP_NOT, line);
             else chunk.emit_op(OpCode::OP_POS, line);
             break;
         }
         case NodeType::BINOP: {
-            compile_node(node->left.get(), chunk, sym);
-            compile_node(node->right.get(), chunk, sym);
+            compile_node(node->left.get(), chunk, ctx);
+            compile_node(node->right.get(), chunk, ctx);
             switch (node->op) {
                 case TokenType::PLUS:  chunk.emit_op(OpCode::OP_ADD, line); break;
                 case TokenType::MINUS: chunk.emit_op(OpCode::OP_SUB, line); break;
@@ -1047,47 +1594,47 @@ static void compile_node(const ASTNode* node, Chunk& chunk, SymTable& sym) {
             break;
         }
         case NodeType::LOGIC: {
-            compile_node(node->left.get(), chunk, sym);
+            compile_node(node->left.get(), chunk, ctx);
             size_t end_jump = chunk.emit_jump(
                 node->op == TokenType::AND_KW ? OpCode::OP_AND_SHORT : OpCode::OP_OR_SHORT,
                 line
             );
-            compile_node(node->right.get(), chunk, sym);
+            compile_node(node->right.get(), chunk, ctx);
             chunk.emit_op(OpCode::OP_TO_BOOL, line);
             chunk.patch_jump(end_jump, line);
             break;
         }
         case NodeType::CONCAT: {
-            compile_node(node->left.get(), chunk, sym);
-            compile_node(node->right.get(), chunk, sym);
+            compile_node(node->left.get(), chunk, ctx);
+            compile_node(node->right.get(), chunk, ctx);
             chunk.emit_op(OpCode::OP_CONCAT, line);
             break;
         }
         case NodeType::LIST: {
             for (const auto& elem : node->args) {
-                compile_node(elem.get(), chunk, sym);
+                compile_node(elem.get(), chunk, ctx);
             }
             chunk.emit_op(OpCode::OP_MAKE_LIST, line);
             chunk.emit_u16(static_cast<uint16_t>(node->args.size()), line);
             break;
         }
         case NodeType::ADD_LIST: {
-            compile_node(node->left.get(), chunk, sym);
-            uint16_t slot = sym.resolve(node->text);
+            compile_node(node->left.get(), chunk, ctx);
+            uint16_t slot = ctx.sym.resolve(node->text);
             chunk.emit_op(OpCode::OP_ADD_LIST, line);
             chunk.emit_u16(slot, line);
             break;
         }
         case NodeType::DEL_LIST: {
-            compile_node(node->left.get(), chunk, sym);
-            uint16_t slot = sym.resolve(node->text);
+            compile_node(node->left.get(), chunk, ctx);
+            uint16_t slot = ctx.sym.resolve(node->text);
             chunk.emit_op(OpCode::OP_DEL_LIST, line);
             chunk.emit_u16(slot, line);
             break;
         }
         case NodeType::INDEX: {
-            compile_node(node->left.get(), chunk, sym);
-            compile_node(node->right.get(), chunk, sym);
+            compile_node(node->left.get(), chunk, ctx);
+            compile_node(node->right.get(), chunk, ctx);
             chunk.emit_op(OpCode::OP_INDEX, line);
             break;
         }
@@ -1096,7 +1643,7 @@ static void compile_node(const ASTNode* node, Chunk& chunk, SymTable& sym) {
                 throw std::runtime_error("Satir " + std::to_string(line) + ": En fazla 255 arguman verilebilir!");
             }
             for (const auto& arg : node->args) {
-                compile_node(arg.get(), chunk, sym);
+                compile_node(arg.get(), chunk, ctx);
             }
             if (node->text == "write") {
                 chunk.emit_op(OpCode::OP_WRITE, line);
@@ -1111,9 +1658,90 @@ static void compile_node(const ASTNode* node, Chunk& chunk, SymTable& sym) {
                     throw std::runtime_error("Satir " + std::to_string(line) + ": color() tam olarak 1 renk adi bekler!");
                 }
                 chunk.emit_op(OpCode::OP_COLOR, line);
+            } else if (node->text == "clear") {
+                if (!node->args.empty()) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": clear() arguman almaz!");
+                }
+                chunk.emit_op(OpCode::OP_CLEAR, line);
+            } else if (node->text == "len" || node->text == "length") {
+                if (node->args.size() != 1) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": " + node->text + "() tam olarak 1 arguman bekler!");
+                }
+                chunk.emit_op(OpCode::OP_LEN, line);
+            } else if (node->text == "key") {
+                if (node->args.size() > 1) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": key() en fazla 1 tus adi bekler!");
+                }
+                chunk.emit_op(OpCode::OP_KEY, line);
+                chunk.emit_byte(static_cast<uint8_t>(node->args.size()), line);
+            } else if (node->text == "kill") {
+                if (!node->args.empty()) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": kill() arguman almaz!");
+                }
+                chunk.emit_op(OpCode::OP_HALT, line);
             } else if (node->text == "a") {
                 chunk.emit_op(OpCode::OP_INPUT, line);
                 chunk.emit_byte(static_cast<uint8_t>(node->args.size()), line);
+            } else if (node->text == "sqrt" || node->text == "abs" ||
+                       node->text == "floor" || node->text == "ceil" || node->text == "round") {
+                if (!ctx.libs.has_math) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": " + node->text + "() kullanmak icin '#add math+' eklemelisiniz!");
+                }
+                if (node->args.size() != 1) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": " + node->text + "() tam olarak 1 sayi bekler!");
+                }
+                if (node->text == "sqrt") chunk.emit_op(OpCode::OP_SQRT, line);
+                else if (node->text == "abs") chunk.emit_op(OpCode::OP_ABS, line);
+                else if (node->text == "floor") chunk.emit_op(OpCode::OP_FLOOR, line);
+                else if (node->text == "ceil") chunk.emit_op(OpCode::OP_CEIL, line);
+                else chunk.emit_op(OpCode::OP_ROUND, line);
+            } else if (node->text == "pow") {
+                if (!ctx.libs.has_math) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": pow() kullanmak icin '#add math+' eklemelisiniz!");
+                }
+                if (node->args.size() != 2) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": pow(taban, us) 2 sayi bekler!");
+                }
+                chunk.emit_op(OpCode::OP_POW, line);
+            } else if (node->text == "crf") {
+                if (!ctx.libs.has_frafw) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": crf[] kullanmak icin '#add frafw' eklemelisiniz!");
+                }
+                if (node->args.size() != 1) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": crf[] tam olarak 1 dosya adi bekler!");
+                }
+                chunk.emit_op(OpCode::OP_CRF, line);
+            } else if (node->text == "rdf") {
+                if (!ctx.libs.has_frafw) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": rdf[] kullanmak icin '#add frafw' eklemelisiniz!");
+                }
+                if (node->args.size() != 1) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": rdf[] tam olarak 1 dosya adi bekler!");
+                }
+                chunk.emit_op(OpCode::OP_RDF, line);
+                chunk.emit_byte(0, line);
+            } else if (node->text == "wrf") {
+                if (!ctx.libs.has_frafw) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": wrf[] kullanmak icin '#add frafw' eklemelisiniz!");
+                }
+                if (node->args.size() != 2 && node->args.size() != 3) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": wrf[dosya, icerik] 2 arguman bekler!");
+                }
+                chunk.emit_op(OpCode::OP_WRF, line);
+                chunk.emit_byte(static_cast<uint8_t>(node->args.size()), line);
+            } else if (node->text == "dtf") {
+                if (!ctx.libs.has_frafw) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": dtf[] kullanmak icin '#add frafw' eklemelisiniz!");
+                }
+                if (node->args.size() != 1) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": dtf[] tam olarak 1 dosya adi bekler!");
+                }
+                chunk.emit_op(OpCode::OP_DTF, line);
+            } else if (node->text == "opf") {
+                if (node->args.size() != 1) {
+                    throw std::runtime_error("Satir " + std::to_string(line) + ": opf[] tam olarak 1 dosya adi bekler!");
+                }
+                chunk.emit_op(OpCode::OP_OPF, line);
             } else {
                 int rcount = parse_rand_count(node->text);
                 if (rcount == -2) {
@@ -1131,34 +1759,77 @@ static void compile_node(const ASTNode* node, Chunk& chunk, SymTable& sym) {
             }
             break;
         }
+        case NodeType::FUNC_DEF: {
+            auto fn = std::make_shared<FunctionObj>();
+            fn->name = node->text;
+            for (const auto& p : node->params) {
+                fn->param_slots.push_back(ctx.sym.resolve(p));
+            }
+            CompileCtx fn_ctx{ctx.sym, ctx.functions, ctx.libs, true};
+            for (const auto& s : node->args) {
+                compile_stmt(s.get(), fn->chunk, fn_ctx);
+            }
+            uint16_t null_idx = fn->chunk.add_constant(Value::make_null());
+            fn->chunk.emit_op(OpCode::OP_CONST, line);
+            fn->chunk.emit_u16(null_idx, line);
+            fn->chunk.emit_op(OpCode::OP_RETURN, line);
+
+            if (ctx.functions.size() >= 65535) {
+                throw std::runtime_error("Satir " + std::to_string(line) + ": Cok fazla fonksiyon tanimlandi!");
+            }
+            uint16_t fn_id = static_cast<uint16_t>(ctx.functions.size());
+            ctx.functions.push_back(std::move(fn));
+
+            chunk.emit_op(OpCode::OP_DEF_FUNC, line);
+            chunk.emit_u16(fn_id, line);
+            break;
+        }
+        case NodeType::FUNC_CALL: {
+            if (node->args.size() > 255) {
+                throw std::runtime_error("Satir " + std::to_string(line) + ": En fazla 255 arguman verilebilir!");
+            }
+            for (const auto& arg : node->args) {
+                compile_node(arg.get(), chunk, ctx);
+            }
+            uint16_t name_idx = chunk.add_constant(Value::make_str(node->text));
+            chunk.emit_op(OpCode::OP_RUN_FUNC, line);
+            chunk.emit_u16(name_idx, line);
+            chunk.emit_byte(static_cast<uint8_t>(node->args.size()), line);
+            break;
+        }
+        case NodeType::RETURN: {
+            if (!ctx.in_func) {
+                throw std::runtime_error("Satir " + std::to_string(line) + ": 'return' sadece func blogu icinde kullanilabilir!");
+            }
+            if (node->left) {
+                compile_node(node->left.get(), chunk, ctx);
+            } else {
+                uint16_t idx = chunk.add_constant(Value::make_null());
+                chunk.emit_op(OpCode::OP_CONST, line);
+                chunk.emit_u16(idx, line);
+            }
+            chunk.emit_op(OpCode::OP_RETURN, line);
+            break;
+        }
         case NodeType::BLOCK: {
             for (const auto& s : node->args) {
-                compile_node(s.get(), chunk, sym);
-                if (!is_stmt_node(s->type)) {
-                    chunk.emit_op(OpCode::OP_POP, s->line);
-                }
+                compile_stmt(s.get(), chunk, ctx);
             }
             break;
         }
         case NodeType::IF: {
-            compile_node(node->left.get(), chunk, sym);
+            compile_node(node->left.get(), chunk, ctx);
             size_t else_jump = chunk.emit_jump(OpCode::OP_JUMP_IF_FALSE, line);
 
             for (const auto& s : node->args) {
-                compile_node(s.get(), chunk, sym);
-                if (!is_stmt_node(s->type)) {
-                    chunk.emit_op(OpCode::OP_POP, s->line);
-                }
+                compile_stmt(s.get(), chunk, ctx);
             }
 
             if (!node->else_args.empty()) {
                 size_t end_jump = chunk.emit_jump(OpCode::OP_JUMP, line);
                 chunk.patch_jump(else_jump, line);
                 for (const auto& s : node->else_args) {
-                    compile_node(s.get(), chunk, sym);
-                    if (!is_stmt_node(s->type)) {
-                        chunk.emit_op(OpCode::OP_POP, s->line);
-                    }
+                    compile_stmt(s.get(), chunk, ctx);
                 }
                 chunk.patch_jump(end_jump, line);
             } else {
@@ -1167,15 +1838,12 @@ static void compile_node(const ASTNode* node, Chunk& chunk, SymTable& sym) {
             break;
         }
         case NodeType::REPEAT: {
-            compile_node(node->left.get(), chunk, sym);
+            compile_node(node->left.get(), chunk, ctx);
             size_t end_jump = chunk.emit_jump(OpCode::OP_REPEAT_INIT, line);
             size_t loop_start = chunk.code.size();
 
             for (const auto& s : node->args) {
-                compile_node(s.get(), chunk, sym);
-                if (!is_stmt_node(s->type)) {
-                    chunk.emit_op(OpCode::OP_POP, s->line);
-                }
+                compile_stmt(s.get(), chunk, ctx);
             }
 
             chunk.emit_loop(OpCode::OP_REPEAT_NEXT, loop_start, line);
@@ -1184,14 +1852,11 @@ static void compile_node(const ASTNode* node, Chunk& chunk, SymTable& sym) {
         }
         case NodeType::WHILE: {
             size_t loop_start = chunk.code.size();
-            compile_node(node->left.get(), chunk, sym);
+            compile_node(node->left.get(), chunk, ctx);
             size_t exit_jump = chunk.emit_jump(OpCode::OP_JUMP_IF_FALSE, line);
 
             for (const auto& s : node->args) {
-                compile_node(s.get(), chunk, sym);
-                if (!is_stmt_node(s->type)) {
-                    chunk.emit_op(OpCode::OP_POP, s->line);
-                }
+                compile_stmt(s.get(), chunk, ctx);
             }
 
             chunk.emit_loop(OpCode::OP_LOOP, loop_start, line);
@@ -1208,6 +1873,8 @@ class VM {
     std::vector<Value> stack_;
     std::vector<Value> globals_;
     std::vector<long long> loop_counters_;
+    std::unordered_map<std::string, uint16_t> func_map_;
+    bool halted_ = false;
 
     void push(Value v) { stack_.push_back(std::move(v)); }
     Value pop() {
@@ -1222,23 +1889,18 @@ class VM {
         return val;
     }
 
-public:
-    SymTable sym;
+    struct ParamGuard {
+        std::vector<Value>& globals;
+        std::vector<std::pair<uint16_t, Value>> saved;
+        ~ParamGuard() {
+            for (auto& kv : saved) {
+                globals[kv.first] = std::move(kv.second);
+            }
+        }
+    };
 
-    bool should_pause_on_exit() const {
-        auto it = sym.map.find("kill");
-        if (it == sym.map.end()) return false;
-        uint16_t slot = it->second;
-        if (slot >= globals_.size()) return false;
-        const Value& v = globals_[slot];
-        if (v.type == ValType::BOOL) return !v.flag;
-        if (v.type == ValType::NUM) return v.num == 0.0;
-        return false;
-    }
-
-    void run(const Chunk& chunk) {
-        stack_.clear();
-        loop_counters_.clear();
+    Value run_chunk(const Chunk& chunk, size_t stack_base) {
+        size_t loop_base = loop_counters_.size();
         if (globals_.size() < sym.names.size()) {
             globals_.resize(sym.names.size());
         }
@@ -1522,6 +2184,206 @@ public:
                     push(Value::make_null());
                     break;
                 }
+                case OpCode::OP_CLEAR: {
+                    clear_console();
+                    push(Value::make_null());
+                    break;
+                }
+                case OpCode::OP_LEN: {
+                    Value v = pop();
+                    if (v.type == ValType::LIST) {
+                        push(Value::make_num(static_cast<double>(v.list.size())));
+                    } else if (v.type == ValType::STR) {
+                        push(Value::make_num(static_cast<double>(utf8_length(v.str))));
+                    } else {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": len()/length() sadece liste veya metin kabul eder!");
+                    }
+                    break;
+                }
+                case OpCode::OP_KEY: {
+                    uint8_t argc = chunk.code[ip++];
+                    if (argc == 0) {
+                        push(Value::make_str(wait_key_name()));
+                    } else {
+                        Value v = pop();
+                        if (v.type != ValType::STR) {
+                            throw std::runtime_error("Satir " + std::to_string(line) + ": key() tus adi (metin) bekler!");
+                        }
+                        push(Value::make_bool(is_key_pressed(v.str, line)));
+                    }
+                    break;
+                }
+                case OpCode::OP_SQRT: {
+                    Value v = pop();
+                    if (v.type != ValType::NUM) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": sqrt() sadece sayi kabul eder!");
+                    }
+                    if (v.num < 0.0) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": sqrt() negatif sayi alamaz!");
+                    }
+                    push(Value::make_num(std::sqrt(v.num)));
+                    break;
+                }
+                case OpCode::OP_ABS: {
+                    Value v = pop();
+                    if (v.type != ValType::NUM) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": abs() sadece sayi kabul eder!");
+                    }
+                    push(Value::make_num(std::fabs(v.num)));
+                    break;
+                }
+                case OpCode::OP_FLOOR: {
+                    Value v = pop();
+                    if (v.type != ValType::NUM) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": floor() sadece sayi kabul eder!");
+                    }
+                    push(Value::make_num(std::floor(v.num)));
+                    break;
+                }
+                case OpCode::OP_CEIL: {
+                    Value v = pop();
+                    if (v.type != ValType::NUM) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": ceil() sadece sayi kabul eder!");
+                    }
+                    push(Value::make_num(std::ceil(v.num)));
+                    break;
+                }
+                case OpCode::OP_ROUND: {
+                    Value v = pop();
+                    if (v.type != ValType::NUM) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": round() sadece sayi kabul eder!");
+                    }
+                    push(Value::make_num(std::round(v.num)));
+                    break;
+                }
+                case OpCode::OP_POW: {
+                    Value exp_v = pop();
+                    Value base_v = pop();
+                    if (base_v.type != ValType::NUM || exp_v.type != ValType::NUM) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": pow() sadece sayilar kabul eder!");
+                    }
+                    push(Value::make_num(std::pow(base_v.num, exp_v.num)));
+                    break;
+                }
+                case OpCode::OP_CRF: {
+                    Value path = pop();
+                    if (path.type != ValType::STR) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": crf[] dosya adi (metin) bekler!");
+                    }
+                    std::ofstream ofs(path.str, std::ios::binary | std::ios::trunc);
+                    if (!ofs.is_open()) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": Dosya olusturulamadi '" + path.str + "'");
+                    }
+                    push(Value::make_bool(true));
+                    break;
+                }
+                case OpCode::OP_RDF: {
+                    uint8_t auto_print = chunk.code[ip++];
+                    Value path = pop();
+                    if (path.type != ValType::STR) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": rdf[] dosya adi (metin) bekler!");
+                    }
+                    std::ifstream ifs(path.str, std::ios::binary);
+                    if (!ifs.is_open()) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": Dosya okunamadi '" + path.str + "'");
+                    }
+                    std::ostringstream ss;
+                    ss << ifs.rdbuf();
+                    std::string content = ss.str();
+                    if (auto_print) {
+                        std::cout << content << '\n' << std::flush;
+                    }
+                    push(Value::make_str(std::move(content)));
+                    break;
+                }
+                case OpCode::OP_WRF: {
+                    uint8_t argc = chunk.code[ip++];
+                    bool append = false;
+                    if (argc == 3) {
+                        append = pop().is_truthy();
+                    }
+                    Value content = pop();
+                    Value path = pop();
+                    if (path.type != ValType::STR) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": wrf[] ilk arguman olarak dosya adi (metin) bekler!");
+                    }
+                    std::ios::openmode mode = std::ios::binary | (append ? std::ios::app : std::ios::trunc);
+                    std::ofstream ofs(path.str, mode);
+                    if (!ofs.is_open()) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": Dosyaya yazilamadi '" + path.str + "'");
+                    }
+                    ofs << content.to_string();
+                    if (!ofs.good()) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": Dosya yazma hatasi '" + path.str + "'");
+                    }
+                    push(Value::make_bool(true));
+                    break;
+                }
+                case OpCode::OP_DTF: {
+                    Value path = pop();
+                    if (path.type != ValType::STR) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": dtf[] dosya adi (metin) bekler!");
+                    }
+                    if (std::remove(path.str.c_str()) != 0) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": Dosya silinemedi '" + path.str + "'");
+                    }
+                    push(Value::make_bool(true));
+                    break;
+                }
+                case OpCode::OP_OPF: {
+                    Value path = pop();
+                    if (path.type != ValType::STR) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": opf[] dosya adi (metin) bekler!");
+                    }
+                    open_external_file(path.str, line);
+                    push(Value::make_bool(true));
+                    break;
+                }
+                case OpCode::OP_DEF_FUNC: {
+                    uint16_t fn_id = read_u16(chunk, ip);
+                    func_map_[functions[fn_id]->name] = fn_id;
+                    break;
+                }
+                case OpCode::OP_RUN_FUNC: {
+                    uint16_t name_idx = read_u16(chunk, ip);
+                    uint8_t argc = chunk.code[ip++];
+                    const std::string& fn_name = chunk.constants[name_idx].str;
+                    auto it = func_map_.find(fn_name);
+                    if (it == func_map_.end()) {
+                        throw std::runtime_error("Satir " + std::to_string(line) + ": Tanimsiz fonksiyon '" + fn_name + "'");
+                    }
+                    std::shared_ptr<FunctionObj> fn = functions[it->second];
+                    if (argc != fn->param_slots.size()) {
+                        throw std::runtime_error(
+                            "Satir " + std::to_string(line) + ": '" + fn_name + "' fonksiyonu " +
+                            std::to_string(fn->param_slots.size()) + " arguman bekler!"
+                        );
+                    }
+                    size_t arg_base = stack_.size() - argc;
+                    ParamGuard guard{globals_, {}};
+                    guard.saved.reserve(fn->param_slots.size());
+                    for (size_t i = 0; i < fn->param_slots.size(); i++) {
+                        uint16_t pslot = fn->param_slots[i];
+                        guard.saved.emplace_back(pslot, globals_[pslot]);
+                        globals_[pslot] = std::move(stack_[arg_base + i]);
+                    }
+                    stack_.resize(arg_base);
+
+                    Value ret = run_chunk(fn->chunk, stack_.size());
+                    if (halted_) {
+                        loop_counters_.resize(loop_base);
+                        stack_.resize(stack_base);
+                        return Value::make_null();
+                    }
+                    push(std::move(ret));
+                    break;
+                }
+                case OpCode::OP_RETURN: {
+                    Value ret = pop();
+                    loop_counters_.resize(loop_base);
+                    stack_.resize(stack_base);
+                    return ret;
+                }
                 case OpCode::OP_INPUT: {
                     uint8_t argc = chunk.code[ip++];
                     size_t base = stack_.size() - argc;
@@ -1616,25 +2478,57 @@ public:
                     break;
                 }
                 case OpCode::OP_HALT:
-                    return;
+                    halted_ = true;
+                    loop_counters_.resize(loop_base);
+                    stack_.resize(stack_base);
+                    return Value::make_null();
             }
         }
+
+        loop_counters_.resize(loop_base);
+        stack_.resize(stack_base);
+        return Value::make_null();
+    }
+
+public:
+    SymTable sym;
+    std::vector<std::shared_ptr<FunctionObj>> functions;
+    LibState libs;
+
+    bool should_pause_on_exit() const {
+        auto it = sym.map.find("kill");
+        if (it == sym.map.end()) return false;
+        uint16_t slot = it->second;
+        if (slot >= globals_.size()) return false;
+        const Value& v = globals_[slot];
+        if (v.type == ValType::BOOL) return !v.flag;
+        if (v.type == ValType::NUM) return v.num == 0.0;
+        return false;
+    }
+
+    void run(const Chunk& chunk) {
+        stack_.clear();
+        loop_counters_.clear();
+        halted_ = false;
+        run_chunk(chunk, 0);
     }
 };
 
-static void run_source(const std::string& src, VM& vm) {
+static void run_source(const std::string& src, VM& vm, const std::string& script_path = "") {
     auto tokens = tokenize(src);
     Parser parser(tokens);
     auto stmts = parser.parse_all();
 
     Chunk chunk;
+    CompileCtx ctx{vm.sym, vm.functions, vm.libs, false};
     for (const auto& stmt : stmts) {
-        compile_node(stmt.get(), chunk, vm.sym);
-        if (!is_stmt_node(stmt->type)) {
-            chunk.emit_op(OpCode::OP_POP, stmt->line);
-        }
+        compile_stmt(stmt.get(), chunk, ctx);
     }
     chunk.emit_op(OpCode::OP_HALT, 0);
+
+    if (vm.libs.has_sudo) {
+        request_admin_and_relaunch(script_path);
+    }
 
     vm.run(chunk);
 }
@@ -1664,7 +2558,7 @@ int main(int argc, char** argv) {
         std::ostringstream ss;
         ss << file.rdbuf();
         try {
-            ds::run_source(ss.str(), vm);
+            ds::run_source(ss.str(), vm, filename);
         } catch (const std::exception& e) {
             ds::reset_console_color();
             std::cerr << "Hata: " << e.what() << "\n";
@@ -1677,7 +2571,7 @@ int main(int argc, char** argv) {
             ds::reset_console_color();
         }
     } else {
-        std::cout << "DScript VM v0.6 (.ds) [C++ Bytecode VM] (Cikmak icin 'exit')\n";
+        std::cout << "DScript VM v0.7 (.ds) [C++ Bytecode VM] (Cikmak icin 'exit')\n";
         std::string line;
         while (true) {
             std::cout << ">>> ";
