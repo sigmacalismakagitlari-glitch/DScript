@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DScript
+Comment=DScript Bytecode VM
+Exec=/usr/local/bin/ds %f
+Icon=/usr/local/share/icons/DScript.png
+Terminal=true
+Categories=Development;Utility;
+Name[tr_TR]=DScriptLinux
